@@ -144,6 +144,7 @@ namespace SCPFromD4Controllers
                     s.JurisdictionId,
                     s.Pedsare1to1,
                     s.ConnType,
+                    s.Port,
                     ct.ControllerTypeID AS ControllerTypeSplit,
                     ct.ControllerTypeID,
                     ct.Description,
@@ -281,7 +282,7 @@ namespace SCPFromD4Controllers
             catch (Exception ex)
             {
                 Log.Error(ex, "Signal {SignalID}: Failed to query ConnType.", signal.SignalID);
-                return requiresPpk ? "sftp" : null;
+                return requiresPpk || signal.Port.HasValue ? "sftp" : null;
             }
 
             if (requiresPpk)
@@ -291,6 +292,18 @@ namespace SCPFromD4Controllers
 
                 Log.Information("Signal {SignalID}: PPK is enabled; using ConnType 'sftp'.",
                     signal.SignalID);
+                return "sftp";
+            }
+
+            // A port means the controller sits behind a shared IP with port forwarding. FTP on port 21 of that
+            // IP would reach whichever controller the router forwards 21 to, so never test or use FTP for it.
+            if (signal.Port.HasValue)
+            {
+                if (!string.Equals(existing, "sftp", StringComparison.OrdinalIgnoreCase))
+                    UpdateSignalConnType(signal, connectionString, "sftp");
+
+                Log.Information("Signal {SignalID}: SFTP port {Port} is set; using ConnType 'sftp'.",
+                    signal.SignalID, signal.Port.Value);
                 return "sftp";
             }
 
@@ -338,11 +351,15 @@ namespace SCPFromD4Controllers
             }
         }
 
+        private const int DefaultSftpPort = 22;
+
+        private static int GetSftpPort(Signal signal) => signal.Port ?? DefaultSftpPort;
+
         private static bool TestSftpConnection(Signal signal, string host, string username, string password)
         {
             try
             {
-                using var sftp = new SftpClient(host, username, password);
+                using var sftp = new SftpClient(host, GetSftpPort(signal), username, password);
                 sftp.Connect();
                 bool connected = sftp.IsConnected;
                 sftp.Disconnect();
@@ -352,7 +369,8 @@ namespace SCPFromD4Controllers
             }
             catch (Exception ex)
             {
-                Log.Warning(ex, "Signal {SignalID} @ {Host}: SFTP test failed.", signal.SignalID, host);
+                Log.Warning(ex, "Signal {SignalID} @ {Host}:{Port}: SFTP test failed.",
+                    signal.SignalID, host, GetSftpPort(signal));
                 return false;
             }
         }
@@ -540,7 +558,7 @@ namespace SCPFromD4Controllers
                 {
                     var keyFile = new PrivateKeyFile(ppkLocation, password);
                     var keyAuth = new PrivateKeyAuthenticationMethod(username, keyFile);
-                    var connectionInfo = new ConnectionInfo(host, username, keyAuth);
+                    var connectionInfo = new ConnectionInfo(host, GetSftpPort(signal), username, keyAuth);
                     sftp = new SftpClient(connectionInfo);
                 }
                 catch (Exception ex)
@@ -552,15 +570,15 @@ namespace SCPFromD4Controllers
             }
             else
             {
-                sftp = new SftpClient(host, username, password);
+                sftp = new SftpClient(host, GetSftpPort(signal), username, password);
             }
 
             using (sftp)
             {
                 try
                 {
-                    Log.Information("Signal {SignalID}: Connecting via SFTP to {Host} {AuthMethod}.",
-                        signal.SignalID, host,
+                    Log.Information("Signal {SignalID}: Connecting via SFTP to {Host}:{Port} {AuthMethod}.",
+                        signal.SignalID, host, GetSftpPort(signal),
                         ppkLocation != null ? "using PPK key" : "using password");
 
                     sftp.Connect();

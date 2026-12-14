@@ -174,6 +174,7 @@ namespace MOE.Common.Models.Repositories
             newVersion.PrimaryName = originalVersion.PrimaryName;
             newVersion.SecondaryName = originalVersion.SecondaryName;
             newVersion.IPAddress = originalVersion.IPAddress;
+            newVersion.Port = originalVersion.Port;
             newVersion.ControllerTypeID = originalVersion.ControllerTypeID;
             newVersion.RegionID = originalVersion.RegionID;
             newVersion.Enabled = originalVersion.Enabled;
@@ -521,6 +522,7 @@ namespace MOE.Common.Models.Repositories
             s.JurisdictionId,
             s.Pedsare1to1,
             s.ConnType,
+            s.Port,
             ct.ControllerTypeID,
             ct.Description,
             ct.SNMPPort,
