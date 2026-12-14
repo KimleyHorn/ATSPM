@@ -244,6 +244,7 @@ namespace MOE.Common.Models
                 && PrimaryName == signalToCompare.PrimaryName
                 && SecondaryName == signalToCompare.SecondaryName
                 && IPAddress == signalToCompare.IPAddress
+                && Port == signalToCompare.Port
                 && Latitude == signalToCompare.Latitude
                 && Longitude == signalToCompare.Longitude
                 && RegionID == signalToCompare.RegionID
@@ -263,6 +264,7 @@ namespace MOE.Common.Models
             CopyCommonSignalSettings(origVersion, newVersion);
             newVersion.SignalID = origVersion.SignalID;
             newVersion.IPAddress = newVersion.IPAddress;
+            newVersion.Port = origVersion.Port;
             newVersion.Start = DateTime.Now;
             newVersion.Note = "Copy of " + origVersion.Note;
             newVersion.Comments = new List<MetricComment>();

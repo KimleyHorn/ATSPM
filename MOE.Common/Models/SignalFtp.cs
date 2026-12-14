@@ -1295,7 +1295,7 @@ namespace MOE.Common.Business
                 //string password = Signal.ControllerType.Password;
                 string remoteDirectory = Signal.ControllerType.FTPDirectory;
                 string localDirectory = SignalFtpOptions.LocalDirectory + Signal.SignalID + @"\";
-                using (SftpClient sftp = new SftpClient(host, username, password))
+                using (SftpClient sftp = new SftpClient(host, Signal.Port ?? 22, username, password))
                 {
                     try
                     {
@@ -1358,7 +1358,9 @@ namespace MOE.Common.Business
                         Protocol = Protocol.Sftp,
                         UserName = Signal.ControllerType.UserName,
                         SshPrivateKeyPath = PPKLocation,
-                        HostName = Signal.IPAddress
+                        HostName = Signal.IPAddress,
+                        // 0 tells WinSCP to use the protocol's default port (22).
+                        PortNumber = Signal.Port ?? 0
                     };
 
                     // If we want to accept any fingerprint

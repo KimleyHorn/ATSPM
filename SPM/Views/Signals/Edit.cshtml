@@ -131,6 +131,13 @@
                             @*@Html.EditorFor(model => model.Pedsare1to1, new {htmlAttributes = new { @class = "control-label", id = "Pedsare1to1-value" }, onchange = "UpdatePedsare1to1()" } )*@
                         </div>
                     </div>
+                    <div class="form-group-configuration-tool  form-group col-md-1">
+                        @Html.LabelFor(model => model.Port, htmlAttributes: new { @class = "control-label" })
+                        <div class="">
+                            @Html.EditorFor(model => model.Port, new { htmlAttributes = new { @class = "form-control", placeholder = "22", min = 1, max = 65535, title = "Leave empty to use the default SFTP port (22). Set it when signals share an IP address and the router forwards a different port to each controller." } })
+                            @Html.ValidationMessageFor(model => model.Port, "", new { id = "Port-error", @class = "text-danger" })
+                        </div>
+                    </div>
 
 
                     <div class="col-md-6">

@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -356,6 +357,11 @@ namespace SFTPFromAllControllers
             if (!IPAddress.TryParse(signal.IPAddress, out _))
                 return false;
 
+            // With a port set, the IP belongs to a router shared by several controllers, so a ping only proves
+            // the router is up. Check that this controller's forwarded SFTP port accepts a connection instead.
+            if (signal.Port.HasValue)
+                return CanConnectToPort(signal.IPAddress, signal.Port.Value);
+
             Ping pingSender = new Ping();
             PingOptions pingOptions = new PingOptions
             {
@@ -387,6 +393,32 @@ namespace SFTPFromAllControllers
 
             // Consider IP valid if at least one attempt succeeds
             return successCount > 0;
+        }
+
+        private static bool CanConnectToPort(string ipAddress, int port)
+        {
+            const int attempts = 3;
+            const int timeoutMilliseconds = 2000;
+
+            for (int i = 0; i < attempts; i++)
+            {
+                try
+                {
+                    using (var client = new TcpClient())
+                    {
+                        var connect = client.ConnectAsync(ipAddress, port);
+                        if (connect.Wait(timeoutMilliseconds) && client.Connected)
+                            return true;
+                    }
+                }
+                catch
+                {
+                    // Ignore failed attempts
+                }
+                Thread.Sleep(100);
+            }
+
+            return false;
         }
 
         private class RunCounters

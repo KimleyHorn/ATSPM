@@ -88,6 +88,15 @@ namespace MOE.Common.Models
         [DataMember]
         public string IPAddress { get; set; }
 
+        /// <summary>
+        /// SFTP port for this controller. Leave empty to use the default port (22). Set it when several
+        /// controllers share one IP address and the router forwards a different port to each one.
+        /// </summary>
+        [Display(Name = "SFTP Port")]
+        [Range(1, 65535)]
+        [DataMember]
+        public int? Port { get; set; }
+
         [Required]
         [StringLength(30)]
         [DataMember]

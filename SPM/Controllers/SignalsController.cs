@@ -628,6 +628,7 @@ namespace SPM.Controllers
                 copyVersion.VersionActionId = 4;
                 copyVersion.Start = DateTime.Now;
                 copyVersion.IPAddress = originalSignalVersion.IPAddress;
+                copyVersion.Port = originalSignalVersion.Port;
                 copyVersion.Note = "Copy of Version " + originalSignalVersion.Note;
             }
             try
