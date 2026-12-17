@@ -1,5 +1,8 @@
 ﻿using System.Configuration;
 using Dapper;
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using FluentFTP;
 using Microsoft.Data.SqlClient;
 using MOE.Common.Business;
@@ -64,13 +67,21 @@ namespace SCPFromD4Controllers
                 Log.Information("Found {Count} signal(s) to process.", signalList.Count);
 
                 var options = new ParallelOptions { MaxDegreeOfParallelism = maxThreads };
+                if (!signalFtpOptions.DeleteAfterFtp)
+                    throw new InvalidOperationException("DeleteFilesAfterFTP must be enabled; downloads are disabled when remote deletion is disabled.");
 
                 Parallel.ForEach(signalList, options, signal =>
                 {
                     try
                     {
-                        EnsureLocalDirectory(signalFtpOptions.LocalDirectory, signal.SignalID);
-                        GetD4Files(signal, signalFtpOptions, connectionString, physicalLocationFallbacks);
+                        var host = signal.IPAddress?.Trim();
+                        if (string.IsNullOrWhiteSpace(host))
+                        {
+                            Log.Error("Signal {SignalID}: No controller address; skipping.", signal.SignalID);
+                            return;
+                        }
+                            EnsureLocalDirectory(signalFtpOptions.LocalDirectory, signal.SignalID);
+                            GetD4Files(signal, signalFtpOptions, connectionString, physicalLocationFallbacks);
                     }
                     catch (Exception ex)
                     {
@@ -97,6 +108,27 @@ namespace SCPFromD4Controllers
         // -------------------------------------------------------------------------
         // Helpers
         // -------------------------------------------------------------------------
+
+        private static readonly ConcurrentDictionary<string, byte> QuarantinedControllers = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, byte> ListingTimedOutControllers = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, object> ControllerLocks = new(StringComparer.OrdinalIgnoreCase);
+
+        private static string QuarantinePath(string localDirectory, string endpoint)
+        {
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
+            return Path.Combine(localDirectory, ".controller-quarantine", hash + ".txt");
+        }
+
+        private static void QuarantineController(Signal signal, SignalFtpOptions options, string host, string protocol, string reason)
+        {
+            var endpoint = ControllerTransfers.EndpointKey(host, protocol,
+                protocol == "sftp" ? GetSftpPort(signal) : 21);
+            QuarantinedControllers[endpoint] = 0;
+            var path = QuarantinePath(options.LocalDirectory, endpoint);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, $"Controller: {endpoint}\nSignal: {signal.SignalID}\nTime: {DateTimeOffset.Now:O}\nReason: {reason}\n");
+            Log.Error("Signal {SignalID}: Endpoint {Endpoint} quarantined: {Reason}. Marker: {Marker}", signal.SignalID, endpoint, reason, path);
+        }
 
         private static void EnsureLocalDirectory(string localDirectory, string signalId)
         {
@@ -412,7 +444,7 @@ namespace SCPFromD4Controllers
         {
             string username = signal.ControllerType.UserName;
             string password = signal.ControllerType.Password;
-            string host = signal.IPAddress;
+            string host = signal.IPAddress.Trim();
             string localDirectory = Path.Combine(options.LocalDirectory, signal.SignalID) + @"\";
             string? connType = GetOrDetectConnType(signal, connectionString, host, username, password, options.RequiresPpk);
             var remoteDirectories = GetRemoteDirectories(signal, options, physicalLocationFallbacks);
@@ -431,37 +463,57 @@ namespace SCPFromD4Controllers
                 return;
             }
 
-            if (connType.Equals("sftp", StringComparison.OrdinalIgnoreCase))
+            var protocol = connType.Trim().ToLowerInvariant();
+            if (protocol != "sftp" && protocol != "ftp")
             {
-                if (options.RequiresPpk)
-                {
-                    string? ppkLocation = GetPpkLocation(signal, options.PpkLocation);
-
-                    if (string.IsNullOrWhiteSpace(ppkLocation))
-                    {
-                        Log.Error("PPK is required but no jurisdiction key or fallback PPK path is configured. Skipping signal {SignalID}.",
-                            signal.SignalID);
-                        return;
-                    }
-
-                    if (!File.Exists(ppkLocation))
-                    {
-                        Log.Error("PPK file not found at path: {PpkLocation}. Skipping signal {SignalID}.",
-                            ppkLocation, signal.SignalID);
-                        return;
-                    }
-
-                    FetchViaSftp(signal, options, host, username, password, remoteDirectories, localDirectory,
-                        ppkLocation);
-                }
-                else
-                {
-                    FetchViaSftp(signal, options, host, username, password, remoteDirectories, localDirectory);
-                }
+                Log.Warning("Signal {SignalID}: Unsupported connection type {Type}.", signal.SignalID, connType);
+                return;
             }
-            else if (connType.Equals("ftp", StringComparison.OrdinalIgnoreCase))
+            var endpoint = ControllerTransfers.EndpointKey(host, protocol, protocol == "sftp" ? GetSftpPort(signal) : 21);
+            lock (ControllerLocks.GetOrAdd(endpoint, _ => new object()))
             {
-                FetchViaFtp(signal, options, host, username, password, remoteDirectories, localDirectory);
+                if (ListingTimedOutControllers.ContainsKey(endpoint))
+                {
+                    Log.Warning("Signal {SignalID}: Endpoint {Endpoint} had a listing timeout; skipping this run.", signal.SignalID, endpoint);
+                    return;
+                }
+                if (QuarantinedControllers.ContainsKey(endpoint) || File.Exists(QuarantinePath(options.LocalDirectory, endpoint)))
+                {
+                    Log.Error("Signal {SignalID}: Endpoint {Endpoint} is quarantined; skipping.", signal.SignalID, endpoint);
+                    return;
+                }
+                if (protocol == "sftp")
+                {
+                    if (options.RequiresPpk)
+                    {
+                        string? ppkLocation = GetPpkLocation(signal, options.PpkLocation);
+
+                        if (string.IsNullOrWhiteSpace(ppkLocation))
+                        {
+                            Log.Error("PPK is required but no jurisdiction key or fallback PPK path is configured. Skipping signal {SignalID}.",
+                                signal.SignalID);
+                            return;
+                        }
+
+                        if (!File.Exists(ppkLocation))
+                        {
+                            Log.Error("PPK file not found at path: {PpkLocation}. Skipping signal {SignalID}.",
+                                ppkLocation, signal.SignalID);
+                            return;
+                        }
+
+                        FetchViaSftp(signal, options, host, username, password, remoteDirectories, localDirectory,
+                            ppkLocation);
+                    }
+                    else
+                    {
+                        FetchViaSftp(signal, options, host, username, password, remoteDirectories, localDirectory);
+                    }
+                }
+                else if (protocol == "ftp")
+                {
+                    FetchViaFtp(signal, options, host, username, password, remoteDirectories, localDirectory);
+                }
             }
         }
 
@@ -599,28 +651,46 @@ namespace SCPFromD4Controllers
                         ? files.OrderByDescending(x => x.FullName).FirstOrDefault()
                         : null;
 
+                    var existingFile = files.FirstOrDefault(file => (!options.SkipCurrentLog || currentLog != file) && File.Exists(Path.Combine(localDirectory, file.Name)));
+                    if (existingFile != null)
+                    {
+                        QuarantineController(signal, options, host, "sftp", $"Remote file {existingFile.FullName} already exists locally; verify the previous transfer and remote deletion.");
+                        return;
+                    }
+
                     foreach (var file in files)
                     {
                         try
                         {
+                            if (options.SkipCurrentLog && currentLog == file)
+                            {
+                                Log.Information("Signal {SignalID}: Skipping current SFTP log {File}.", signal.SignalID, file.FullName);
+                                continue;
+                            }
                             string localPath = Path.Combine(localDirectory, file.Name);
-                            using var fs = File.OpenWrite(localPath);
-                            sftp.DownloadFile(file.FullName, fs);
+                            var before = sftp.GetAttributes(file.FullName);
+                            ControllerTransfers.DownloadAndPublishAsync(localPath, before.Size,
+                                stream => { sftp.DownloadFile(file.FullName, stream); return Task.CompletedTask; },
+                                () =>
+                                {
+                                    var after = sftp.GetAttributes(file.FullName);
+                                    if (after.Size != before.Size || after.LastWriteTimeUtc != before.LastWriteTimeUtc)
+                                        throw new InvalidDataException("Remote file changed during transfer: " + file.FullName);
+                                    return Task.CompletedTask;
+                                }).GetAwaiter().GetResult();
                             Log.Information("Signal {SignalID}: Downloaded {File}.", signal.SignalID, file.Name);
 
                             if (!options.DeleteAfterFtp)
                                 continue;
 
-                            if (options.SkipCurrentLog && currentLog == file)
-                            {
-                                Log.Information("Signal {SignalID}: Skipped deleting current SFTP log {File}.",
-                                    signal.SignalID, file.FullName);
-                                continue;
-                            }
-
                             if (sftp.Exists(file.FullName))
                             {
-                                sftp.DeleteFile(file.FullName);
+                                try { sftp.DeleteFile(file.FullName); }
+                                catch (Exception ex)
+                                {
+                                    QuarantineController(signal, options, host, "sftp", $"Downloaded {file.FullName}, but remote deletion failed: {ex.Message}");
+                                    return;
+                                }
                                 Log.Information("Signal {SignalID}: Deleted remote SFTP file {File}.",
                                     signal.SignalID, file.FullName);
                             }
@@ -698,7 +768,7 @@ namespace SCPFromD4Controllers
 
                 Task.Run(async () =>
                 {
-                    await using var ftp = new AsyncFtpClient(host, username, password, config: new FtpConfig
+                    var ftp = new AsyncFtpClient(host, username, password, config: new FtpConfig
                     {
                         ConnectTimeout = 30000,
                         ReadTimeout = 180000,
@@ -706,8 +776,13 @@ namespace SCPFromD4Controllers
                         DataConnectionReadTimeout = 180000,
                         SocketKeepAlive = true,
                         RetryAttempts = 3,
+                        DownloadDataType = FtpDataType.Binary,
                         ValidateAnyCertificate = true
                     });
+
+                    var cleanupDeferred = false;
+                    try
+                    {
 
                     await ftp.AutoConnect();
 
@@ -728,10 +803,50 @@ namespace SCPFromD4Controllers
                         return;
 
                     // --- Step 3: Get listing with full symlink resolution ---
-                    var filesToDownload = await ResolveFilesFromDirectory(ftp, signal, remoteDirectory);
+                    var configuredTimeout = ConfigurationManager.AppSettings["FTPListingTimeoutInSeconds"];
+                    var listingTimeoutSeconds = string.IsNullOrWhiteSpace(configuredTimeout)
+                        ? 180 : int.Parse(configuredTimeout);
+                    if (listingTimeoutSeconds <= 0)
+                        throw new InvalidOperationException("FTPListingTimeoutInSeconds must be a positive number.");
+
+                    var listingCancellation = new CancellationTokenSource();
+                    var listingTask = Task.Run(() => ResolveFilesFromDirectory(ftp, signal, remoteDirectory, listingCancellation.Token));
+                    List<(string RemotePath, string FileName)> filesToDownload;
+                    try
+                    {
+                        filesToDownload = await listingTask.WaitAsync(TimeSpan.FromSeconds(listingTimeoutSeconds));
+                        listingCancellation.Dispose();
+                    }
+                    catch (TimeoutException)
+                    {
+                        ListingTimedOutControllers[ControllerTransfers.EndpointKey(host, "ftp", 21)] = 0;
+                        cleanupDeferred = true;
+                        // Do not wait for an unresponsive FTP library while disposing its client.
+                        _ = Task.Run(async () =>
+                        {
+                            try { listingCancellation.Cancel(); await listingTask; }
+                            catch (Exception) { /* The timed-out result must never be used. */ }
+                            finally { listingCancellation.Dispose(); await ftp.DisposeAsync(); }
+                        });
+                        Log.Error("Signal {SignalID} @ {Host}: FTP directory listing timed out after {Seconds} seconds; skipping controller.",
+                            signal.SignalID, host, listingTimeoutSeconds);
+                        return;
+                    }
+                    catch
+                    {
+                        listingCancellation.Dispose();
+                        throw;
+                    }
 
                     Log.Information("Signal {SignalID}: Total files resolved for download: {Count}",
                         signal.SignalID, filesToDownload.Count);
+
+                    // Resolve aliases and reject destination collisions before any local/remote mutations.
+                    var resolvedCount = filesToDownload.Count;
+                    filesToDownload = ControllerTransfers.BuildDownloadPlan(filesToDownload);
+                    if (filesToDownload.Count != resolvedCount)
+                        Log.Information("Signal {SignalID}: Deduplicated FTP plan files={Files} aliases={Aliases}.",
+                            signal.SignalID, filesToDownload.Count, resolvedCount - filesToDownload.Count);
 
                     if (filesToDownload.Count == 0)
                     {
@@ -741,34 +856,55 @@ namespace SCPFromD4Controllers
                         return;
                     }
 
+                    var existingFile = filesToDownload.FirstOrDefault(file => File.Exists(Path.Combine(localDirectory, file.FileName)));
+                    if (existingFile != default)
+                    {
+                        QuarantineController(signal, options, host, "ftp", $"Remote file {existingFile.RemotePath} already exists locally; verify the previous transfer and remote deletion.");
+                        return;
+                    }
+
                     // --- Step 4: Download ---
                     foreach (var (remotePath, fileName) in filesToDownload)
                     {
                         try
                         {
                             string localFilePath = Path.Combine(localDirectory, fileName);
+                            if (File.Exists(localFilePath))
+                            {
+                                QuarantineController(signal, options, host, "ftp", $"Remote file {remotePath} already exists locally; verify the previous transfer and remote deletion.");
+                                return;
+                            }
                             Log.Information("Signal {SignalID}: Downloading {RemotePath} -> {LocalPath}",
                                 signal.SignalID, remotePath, localFilePath);
 
-                            var status = await ftp.DownloadFile(localFilePath, remotePath);
-
-                            if (status == FtpStatus.Success)
-                            {
-                                Log.Information("Signal {SignalID}: Downloaded {File} successfully.",
-                                    signal.SignalID, fileName);
-
-                                if (options.DeleteAfterFtp)
+                            var expectedSize = await ftp.GetFileSize(remotePath, -1);
+                            var modified = await ftp.GetModifiedTime(remotePath);
+                            await ControllerTransfers.DownloadAndPublishAsync(localFilePath, expectedSize,
+                                async stream =>
                                 {
-                                    await ftp.DeleteFile(remotePath);
-                                    Log.Information("Signal {SignalID}: Deleted remote file {File}.",
-                                        signal.SignalID, remotePath);
-                                }
-                            }
-                            else
+                                    if (!await ftp.DownloadStream(stream, remotePath))
+                                        throw new IOException("FTP transfer did not complete: " + remotePath);
+                                },
+                                async () =>
+                                {
+                                    if (await ftp.GetFileSize(remotePath, -1) != expectedSize ||
+                                        (modified != DateTime.MinValue && await ftp.GetModifiedTime(remotePath) != modified))
+                                        throw new InvalidDataException("Remote file changed during transfer: " + remotePath);
+                                });
+
+                            Log.Information("Signal {SignalID}: Downloaded {File} successfully.",
+                                signal.SignalID, fileName);
+
+                            if (options.DeleteAfterFtp)
                             {
-                                Log.Warning("Signal {SignalID}: Download of {File} returned status {Status}.",
-                                    signal.SignalID, fileName, status);
-                                return;
+                                try { await ftp.DeleteFile(remotePath); }
+                                catch (Exception ex)
+                                {
+                                    QuarantineController(signal, options, host, "ftp", $"Downloaded {remotePath}, but remote deletion failed: {ex.Message}");
+                                    return;
+                                }
+                                Log.Information("Signal {SignalID}: Deleted remote file {File}.",
+                                    signal.SignalID, remotePath);
                             }
                         }
                         catch (Exception ex)
@@ -780,6 +916,13 @@ namespace SCPFromD4Controllers
 
                     await ftp.Disconnect();
                     Log.Information("Signal {SignalID}: FTP transfer complete.", signal.SignalID);
+
+                    }
+                    finally
+                    {
+                        if (!cleanupDeferred)
+                            await ftp.DisposeAsync();
+                    }
 
                 }).GetAwaiter().GetResult();
             }
@@ -917,19 +1060,23 @@ namespace SCPFromD4Controllers
         /// Returns a list of (remotePath, fileName) tuples ready for download.
         /// </summary>
         private static async Task<List<(string RemotePath, string FileName)>> ResolveFilesFromDirectory(
-            AsyncFtpClient ftp, Signal signal, string directory)
+            AsyncFtpClient ftp, Signal signal, string directory, CancellationToken cancellationToken,
+            HashSet<string>? visited = null)
         {
             var results = new List<(string, string)>();
+            visited ??= new HashSet<string>(StringComparer.Ordinal);
+            if (!visited.Add(ControllerTransfers.NormalizeRemotePath(directory))) return results;
 
             try
             {
-                var listing = await ftp.GetListing(directory, FtpListOption.ForceList | FtpListOption.Auto);
+                var listing = await ftp.GetListing(directory, FtpListOption.ForceList | FtpListOption.Auto, cancellationToken);
 
                 Log.Information("Signal {SignalID}: Listed '{Dir}' — {Count} item(s) found.",
                     signal.SignalID, directory, listing.Length);
 
                 foreach (var item in listing)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     Log.Debug("Signal {SignalID}: Item — Name={Name}, Type={Type}, LinkTarget={LinkTarget}",
                         signal.SignalID, item.Name, item.Type, item.LinkTarget ?? "N/A");
 
@@ -962,8 +1109,9 @@ namespace SCPFromD4Controllers
                         bool targetIsDirectory = false;
                         try
                         {
-                            targetIsDirectory = await ftp.DirectoryExists(target);
+                            targetIsDirectory = await ftp.DirectoryExists(target, cancellationToken);
                         }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                         catch (Exception ex)
                         {
                             Log.Warning(ex,
@@ -977,7 +1125,7 @@ namespace SCPFromD4Controllers
                             Log.Information(
                                 "Signal {SignalID}: Symlink {Name} points to directory {Target}, recursing...",
                                 signal.SignalID, item.Name, target);
-                            var subFiles = await ResolveFilesFromDirectory(ftp, signal, target);
+                            var subFiles = await ResolveFilesFromDirectory(ftp, signal, target, cancellationToken, visited);
                             results.AddRange(subFiles);
                         }
                         else
@@ -999,6 +1147,7 @@ namespace SCPFromD4Controllers
                     }
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 Log.Error(ex, "Signal {SignalID}: Error resolving files from directory '{Dir}'.",
