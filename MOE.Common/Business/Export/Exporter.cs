@@ -66,13 +66,12 @@ namespace MOE.Common.Business.Export
             var repo = Models.Repositories.SignalsRepositoryFactory.Create();
             Models.Repositories.DetectorRepositoryFactory.Create();
             var signal = repo.GetLatestVersionOfSignalBySignalID(signalId);
-            var detectors = signal.GetDetectorsForSignal();
 
             byte[] fileBytes;
             using (var package = new ExcelPackage(inStream))
             {
                 ExportSignalInformation(package.Workbook, signal);
-                ExportApproaches(package.Workbook, detectors);
+                ExportApproaches(package.Workbook, signal.Approaches);
                 fileBytes = package.GetAsByteArray();
             }
             return fileBytes;
@@ -97,27 +96,45 @@ namespace MOE.Common.Business.Export
             sheet.Cells[5, 6].Value = signal.IPAddress;
         }
 
-        private static void ExportApproaches(ExcelWorkbook workbook, List<Models.Detector> detectors)
+        private static void ExportApproaches(ExcelWorkbook workbook, ICollection<Approach> approaches)
         {
-            for (var i = 1; i < 9; i++)
+            var orderedApproaches = (approaches ?? new List<Approach>())
+                .OrderBy(a => a.ProtectedPhaseNumber).ThenBy(a => a.ApproachID).ToList();
+            if (orderedApproaches.Count > 16)
+                throw new InvalidOperationException("Cannot export more than 16 approaches in an ATSPM import workbook.");
+
+            // Reserve each phase's matching sheet before assigning remaining approaches.
+            var assigned = new Dictionary<int, Approach>();
+            var remaining = new List<Approach>();
+            foreach (var approach in orderedApproaches)
             {
+                var phase = approach.ProtectedPhaseNumber;
+                if (phase >= 1 && phase <= 16 && !assigned.ContainsKey(phase))
+                    assigned.Add(phase, approach);
+                else
+                    remaining.Add(approach);
+            }
+            foreach (var approach in remaining)
+                assigned.Add(Enumerable.Range(1, 16).First(i => !assigned.ContainsKey(i)), approach);
+
+            foreach (var entry in assigned.OrderBy(x => x.Key))
+            {
+                var i = entry.Key;
                 var sheet = workbook.Worksheets[$"Approach {i}"];
-                var approachDetectors = detectors.Where(x => x.Approach.ProtectedPhaseNumber == i).ToList();
-                if (!approachDetectors.Any()) continue;
-                var det = approachDetectors.First();
-                sheet.Cells[4, 2].Value = det.Approach.DirectionType.Abbreviation;
-                sheet.Cells[5, 2].Value = det.Approach.Description;
-                sheet.Cells[4, 4].Value = det.Approach.ProtectedPhaseNumber;
-                sheet.Cells[5, 4].Value = det.Approach.PermissivePhaseNumber;
-                sheet.Cells[4, 6].Value = det.Approach.IsProtectedPhaseOverlap;
-                sheet.Cells[5, 6].Value = det.Approach.IsPermissivePhaseOverlap;
-                sheet.Cells[4, 8].Value = det.Approach.MPH;
-                sheet.Cells[5, 8].Value = det.Approach.IsPedestrianPhaseOverlap;
-                sheet.Cells[4, 10].Value = det.Approach.PedestrianPhaseNumber;
-                sheet.Cells[5, 10].Value = det.Approach.PedestrianDetectors;
+                var approach = entry.Value;
+                sheet.Cells[4, 2].Value = approach.DirectionType.Abbreviation;
+                sheet.Cells[5, 2].Value = approach.Description;
+                sheet.Cells[4, 4].Value = approach.ProtectedPhaseNumber;
+                sheet.Cells[5, 4].Value = approach.PermissivePhaseNumber;
+                sheet.Cells[4, 6].Value = approach.IsProtectedPhaseOverlap;
+                sheet.Cells[5, 6].Value = approach.IsPermissivePhaseOverlap;
+                sheet.Cells[4, 8].Value = approach.MPH;
+                sheet.Cells[5, 8].Value = approach.IsPedestrianPhaseOverlap;
+                sheet.Cells[4, 10].Value = approach.PedestrianPhaseNumber;
+                sheet.Cells[5, 10].Value = approach.PedestrianDetectors;
 
                 var row = 10;
-                foreach (var detector in approachDetectors)
+                foreach (var detector in approach.Detectors ?? new List<Models.Detector>())
                 {
                     sheet.Cells[row, 1].Value = detector.DetChannel;
                     if (detector.DetectionTypeIDs.Contains(2))

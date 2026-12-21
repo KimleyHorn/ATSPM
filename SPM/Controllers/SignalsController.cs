@@ -401,7 +401,7 @@ namespace SPM.Controllers
 
         private void ImportApproachesAndDetectors(ExcelPackage package, Signal signal)
         {
-            for (var i = 1; i < 9; i++)
+            for (var i = 1; i <= 16; i++)
             {
                 var sheet = package.Workbook.Worksheets[$"Approach {i}"];
                 if (sheet != null)
